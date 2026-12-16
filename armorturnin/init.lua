@@ -6,7 +6,8 @@
             Opens the Armor Turn-In window and scans your bags/general inventory. The set with
             the most pieces is offered in a Yes/No prompt. Yes = navigate to that set's GM with
             MQ2Nav and hand the pieces in on arrival (the Yes click is the confirmation).
-            No = back to idle; click "Scan Inventory" to be prompted again.
+            No = back to idle; click "Scan Inventory" to be prompted again, or click any set in
+            the table to be prompted for that one instead.
             If the chosen GM can't be reached (no mesh / no path / nav stopped short / timeout /
             despawned), another GM of the SAME set in this zone that is reachable is offered.
         /armorturnin         -- toggle (hide/show) the window
@@ -20,6 +21,11 @@
         /lua run armorturnin auto               -- auto-detect from target/nearby GM and give
         (dry / --dry-run / -n are all accepted, anywhere in the arguments)
         Headless mode does NOT move your character. Stand next to the guildmaster first.
+
+    Primary character:
+        Only the primary character can hand armor in. Its name is kept in
+        <config folder>\armor_primary.txt (default: Bowner), shared with bulktrade. Change it
+        there with "Make primary" or /bulktrade primary. "dry" works on any character.
 
     Notes:
         * Only items in general inventory (pack slots 23-34) and inside bags are given.
@@ -48,6 +54,10 @@ local ARMOR_SETS = {
                                  class = 'Beastlord',
       items = { 'Anthemion Skullcap', 'Anthemion Jerkin', 'Anthemion Armbands', 'Anthemion Wristguard',
                 'Anthemion Gloves', 'Anthemion Leggings', 'Anthemion Boots' } },
+    { set = 'Shadow Rage',       gms = { 'Trelli Steelswinger' },
+                                 class = 'Berserker',
+      items = { 'Shadow Rage Helm', 'Shadow Rage Tunic', 'Shadow Rage Sleeves', 'Shadow Rage Wristguard',
+                'Shadow Rage Gloves', 'Shadow Rage Leggings', 'Shadow Rage Boots' } },
     { set = 'Ethereal Mist',     gms = { 'High Priest Elikor', 'High Priest Eliwan', 'High Priest Vasil' },
                                  class = 'Cleric',
       items = { 'Ethereal Mist Helm', 'Ethereal Mist Chestplate', 'Ethereal Mist Vambraces', 'Ethereal Mist Bracers',
@@ -183,6 +193,24 @@ local function giveWndOpen() return mq.TLO.Window('GiveWnd').Open() == true end
 
 local function lower(s) return s and s:lower() or '' end
 
+-- The one primary character (same file and rules as ROLE in bulktrade - keep them in step).
+-- Name in the file; the default when there is no file yet; nil when it cannot be read properly.
+local DEFAULT_PRIMARY = 'Bowner'
+local function readPrimary()
+    local f, _, code = io.open(mq.configDir .. '\\armor_primary.txt', 'r')
+    if not f then return code == 2 and DEFAULT_PRIMARY or nil end
+    local txt = f:read('*a') or ''
+    f:close()
+    return txt:match('^(%a+)%s*\n')
+end
+-- nil when this character may hand armor in, otherwise the reason it may not.
+local function notPrimary()
+    local who = readPrimary()
+    if who and lower(who) == lower(mq.TLO.Me.CleanName()) then return nil end
+    return string.format('Only the primary character (%s) can turn in armor. Change it in bulktrade (/bulktrade primary).',
+        who or 'unknown')
+end
+
 -- Build lowercase lookup sets for each armor set, plus a global item -> set index map.
 local ITEM_TO_SET = {}
 for idx, def in ipairs(ARMOR_SETS) do
@@ -262,16 +290,58 @@ local function findGMSpawn(def, radius)
     return nil, nil
 end
 
--- Put cursor item away and cancel any open give window (returns items).
-local function cleanup()
-    if cursorHasItem() then
-        mq.cmd('/autoinventory')
-        mq.delay(STEP_TIMEOUT_MS, cursorEmpty)
+-- Command that drops the cursor item into a free general-inventory slot that fits it, or nil.
+local function freeSlotCmd()
+    local size = mq.TLO.Cursor.Size() or 4
+    local emptyTop
+    local packs = tonumber(mq.TLO.Me.NumBagSlots() or 0) or 0
+    if packs < 1 or packs > LAST_PACK_SLOT - FIRST_PACK_SLOT + 1 then packs = 10 end
+    for slot = FIRST_PACK_SLOT, FIRST_PACK_SLOT + packs - 1 do
+        local inv = mq.TLO.Me.Inventory(slot)
+        if inv() then
+            local n = inv.Container() or 0
+            if n > 0 and (inv.SizeCapacity() or 0) >= size then
+                for i = 1, n do
+                    if not inv.Item(i)() then
+                        return string.format('/itemnotify in pack%d %d leftmouseup', slot - 22, i)
+                    end
+                end
+            end
+        elseif not emptyTop then
+            emptyTop = string.format('/itemnotify %d leftmouseup', slot)
+        end
     end
+    return emptyTop
+end
+
+-- Put everything on the cursor into the bags. Never /autoinventory: that can equip a piece into an
+-- empty worn slot, where this script would not see it again. False if something is left over.
+local function clearCursor()
+    for _ = 1, 10 do
+        if not cursorHasItem() then return true end
+        mq.delay(300)                        -- let the pick-up / hand-back settle first
+        local cmd = freeSlotCmd()
+        if not cmd then break end
+        msg('Putting %s into the bags.', mq.TLO.Cursor.Name() or 'item')
+        mq.cmd('/nomodkey ' .. cmd)
+        mq.delay(STEP_TIMEOUT_MS, cursorEmpty)
+        mq.delay(200)                        -- a second returned item shows up on the cursor now
+    end
+    if cursorHasItem() then
+        err('%s is still on the cursor (no free bag slot?).', mq.TLO.Cursor.Name() or 'An item')
+        return false
+    end
+    return true
+end
+
+-- Cancel any open give window (returns its items) and put the cursor item(s) away.
+local function cleanup()
     if giveWndOpen() then
         mq.cmd('/notify GiveWnd GVW_Cancel_Button leftmouseup')
         mq.delay(STEP_TIMEOUT_MS, function() return not giveWndOpen() end)
+        mq.delay(300)
     end
+    clearCursor()
 end
 
 ---------------------------------------------------------------------------
@@ -391,6 +461,17 @@ local function giveAll(def, gmId, gmName, shouldAbort)
         return false, m
     end
 
+    -- Pieces only ever go to this guildmaster: same target, an NPC, in range. nil = all good.
+    local function targetProblem()
+        if mq.TLO.Target.ID() ~= gmId or mq.TLO.Target.Type() ~= 'NPC' then
+            return string.format('Lost target on %s.', gmName)
+        end
+        if (mq.TLO.Target.Distance3D() or 9999) > GIVE_RANGE then
+            return string.format('%s is out of range.', gmName)
+        end
+        return nil
+    end
+
     local items = scanInventory(def)
     local totalGiven, trades = 0, 0
     local maxTrades = math.ceil(#items / ITEMS_PER_GIVE) + 3   -- loop guard
@@ -405,8 +486,8 @@ local function giveAll(def, gmId, gmName, shouldAbort)
             return fail('Too many trade attempts; items are not leaving inventory. Stopping.')
         end
 
-        if mq.TLO.Target.ID() ~= gmId then return fail('Lost target on %s.', gmName) end
-        if (mq.TLO.Target.Distance3D() or 9999) > GIVE_RANGE then return fail('%s is out of range.', gmName) end
+        local problem = notPrimary() or targetProblem()
+        if problem then return fail('%s', problem) end
 
         local placed = 0
         for i = 1, math.min(ITEMS_PER_GIVE, #items) do
@@ -427,6 +508,8 @@ local function giveAll(def, gmId, gmName, shouldAbort)
             end
 
             -- Drop on the NPC -> goes into the give window
+            problem = targetProblem()
+            if problem then return fail('%s', problem) end
             mq.cmd('/click left target')
             mq.delay(STEP_TIMEOUT_MS, cursorEmpty)
             if not cursorEmpty() then return fail('Could not place %s in the give window.', it.name) end
@@ -445,6 +528,8 @@ local function giveAll(def, gmId, gmName, shouldAbort)
         mq.delay(pauseMs, shouldAbort)
         if shouldAbort() then return fail('Turn-in aborted by user.') end
         if not giveWndOpen() then return fail('Give window closed before Give was pressed.') end
+        problem = notPrimary()
+        if problem then return fail('%s', problem) end
 
         mq.cmd('/notify GiveWnd GVW_Give_Button leftmouseup')
         mq.delay(STEP_TIMEOUT_MS * 2, function() return not giveWndOpen() end)
@@ -455,10 +540,8 @@ local function giveAll(def, gmId, gmName, shouldAbort)
 
         -- NPC may hand back rewards/items to the cursor; put them away.
         mq.delay(500)
-        if cursorHasItem() then
-            msg('Auto-inventorying %s from cursor.', mq.TLO.Cursor.Name() or 'item')
-            mq.cmd('/autoinventory')
-            mq.delay(STEP_TIMEOUT_MS, cursorEmpty)
+        if not clearCursor() then
+            return fail('Stopped after %d item(s): make room in your bags first.', totalGiven)
         end
         mq.delay(250)
     end
@@ -468,6 +551,8 @@ end
 
 -- Pre-give sanity checks shared by headless and UI. Returns nil or an error string.
 local function preGiveCheck()
+    local no = notPrimary()
+    if no then return no end
     if cursorHasItem() then
         return string.format('Your cursor is not empty (%s). Clear it first.', mq.TLO.Cursor.Name() or '?')
     end
@@ -697,6 +782,20 @@ local function scanAndPrompt()
     msg('%s GM: %s (%s).', ui.status, ui.prompt.gm, ui.prompt.inZone and 'in zone' or 'not in this zone')
 end
 
+-- A set clicked in the table: prompt for that one.
+local function promptFor(idx)
+    refreshCaches()
+    local def, n = ARMOR_SETS[idx], ui.counts[idx] or 0
+    if not def or n == 0 then return end
+    ui.tried = {}
+    local gm = ui.zoneGM[idx]
+    ui.selected = idx
+    ui.prompt = { kind = 'initial', picked = true, idx = idx, count = n, gm = gm or primaryGM(def), inZone = gm ~= nil }
+    ui.state = 'prompt'
+    ui.openPrompt = true
+    ui.status = string.format('Selected: %s (%d pieces).', def.set, n)
+end
+
 local function runGive()
     local def = ARMOR_SETS[ui.selected]
     local gmSpawn = mq.TLO.Spawn(ui.gmId)
@@ -869,6 +968,8 @@ local function processPending()
     ui.pending = nil
     if p.kind == 'scan' then
         if ui.state ~= 'navigating' and ui.state ~= 'giving' then scanAndPrompt() end
+    elseif p.kind == 'pick' then
+        if ui.state ~= 'navigating' and ui.state ~= 'giving' and ui.state ~= 'prompt' then promptFor(p.idx) end
     elseif p.kind == 'yes' then
         if ui.state == 'prompt' and ui.prompt and ui.prompt.inZone then
             local pr = ui.prompt
@@ -940,7 +1041,7 @@ local function drawPromptModal()
             yesNoButtons()
         else
             local def = ARMOR_SETS[p.idx]
-            ImGui.Text(string.format('Most pieces found: %s (%d pieces).', def.set, p.count))
+            ImGui.Text(string.format('%s: %s (%d pieces).', p.picked and 'Selected' or 'Most pieces found', def.set, p.count))
             ImGui.Text(string.format('Guildmaster: %s  (%s)', p.gm, def.class))
             if p.inZone then
                 colored(COLORS.zone, 'GM is in this zone.')
@@ -983,7 +1084,12 @@ local function drawSetTable()
             if row.idx == ui.selected then
                 ImGui.TableSetBgColor(ImGuiTableBgTarget.RowBg1, hl)
             end
-            ImGui.TableNextColumn(); ImGui.Text(def.set)
+            ImGui.TableNextColumn()
+            ImGui.BeginDisabled(row.count == 0 or ui.state == 'giving' or ui.state == 'navigating' or ui.state == 'prompt')
+            local a, b = ImGui.Selectable(def.set .. '##set' .. row.idx, row.idx == ui.selected)
+            if b == nil then b = a end
+            if b == true then ui.pending = { kind = 'pick', idx = row.idx } end
+            ImGui.EndDisabled()
             ImGui.TableNextColumn(); ImGui.Text(def.class)
             ImGui.TableNextColumn(); ImGui.Text(gmListLabel(def, ui.zoneGM[row.idx]))
             ImGui.TableNextColumn(); ImGui.Text(string.format('%d / %d', row.count, (ui.chestLeg and ui.chestLeg[row.idx]) or 0))
@@ -1005,7 +1111,7 @@ local function drawUI()
         local busy = ui.state == 'giving' or ui.state == 'navigating'
 
         -- Inventory summary table
-        ImGui.Text('Planar armor in bags/general inventory (worn items ignored):')
+        ImGui.Text('Planar armor in bags/general inventory (worn items ignored). Click a set to turn it in:')
         drawSetTable()
         if ui.selected > 0 then
             local def = ARMOR_SETS[ui.selected]
@@ -1125,7 +1231,11 @@ if #args > 0 then
             table.insert(nameParts, a)
         end
     end
+    local no = not dryRun and notPrimary()
+    if no then err('%s', no) return end
     runHeadless(table.concat(nameParts, ' '), dryRun)
 else
+    local no = notPrimary()
+    if no then err('%s', no) return end
     runUI()
 end

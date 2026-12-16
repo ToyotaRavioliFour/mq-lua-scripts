@@ -5,11 +5,18 @@
     Goal: every character ends up holding as few armor classes as possible - the classes the
     user assigned to it. Unassigned classes go to the dump mule, overflow to the overflow mule.
 
-    Roles (one script, two roles):
-        /lua run bulktrade            controller: opens the UI. The controller can also be a
-                                      participant (tick its own row in the participant list).
-        /lua run bulktrade worker     worker: no UI, no planning. Executes orders from the
-                                      controller of the session it joined and reports back.
+    Roles (one script, two roles). There is exactly ONE primary character; everyone else is a
+    worker. The primary's name is kept in <config folder>\armor_primary.txt (default: Bowner),
+    shared by every character on this PC and by armorturnin. Each character takes its role from
+    that file, so there can never be two primaries:
+        primary (controller)          has the window, plans, and is the only one that may turn
+                                      armor in. It can also take part in trades (tick its row).
+        worker                        no planning. Executes orders from the primary.
+        /lua run bulktrade            start it on any character; the role is picked automatically
+                                      ("/lua run bulktrade worker" still works and does the same).
+    Changing the primary: "Make primary" in the primary's window, or /bulktrade primary on the
+    character that should become it. Both ask for confirmation. The old primary becomes a worker
+    and passes the session, class owners and mules on to the new one.
         The UI has a "Start worker on checked" button that sends
         `/dex <peer> /lua run bulktrade worker` (only if MQ2DanNet is loaded - optional).
 
@@ -18,6 +25,7 @@
         /bulktrade quit     stop the script on this character
         /bulktrade abort    controller: abort the run; worker: abort the current job
         /bulktrade leave    worker: leave the current session
+        /bulktrade primary  make this character the primary (asks for confirmation)
 
     Transport: mq.actors, mailbox 'bulktrade' in script 'bulktrade'. Every payload is a table
     { to = 'ctl'|'wk', t = <type>, sid = <session id>, ... }. Messages addressed to this same
@@ -126,11 +134,11 @@ local NSETS = #ARMOR_SETS
 
 -- Guildmasters that take each class's armor (names copied from armorturnin; all in poknowledge).
 -- An empty list means "no known name": any NPC in the zone whose class reads as that class's
--- guildmaster is used instead (Berserker: no names known yet - add them here when you have them).
+-- guildmaster is used instead.
 local GUILDMASTERS = {
     ['Bard']                 = { 'Virtuoso Ciadus', 'Virtuoso Legilwan', 'Virtuoso Zoama' },
     ['Beastlord']            = { 'Savage Lord Cedrean', 'Savage Lord Dwev', 'Savage Lord Etherat' },
-    ['Berserker']            = {},
+    ['Berserker']            = { 'Trelli Steelswinger' },
     ['Cleric']               = { 'High Priest Elikor', 'High Priest Eliwan', 'High Priest Vasil' },
     ['Druid']                = { 'Hierophant Trilawyth' },
     ['Enchanter']            = { 'Phantasmist Abaur', 'Phantasmist Salkith', 'Phantasmist Tairon' },
@@ -245,9 +253,8 @@ do
     local f = io.open(logFilePath, 'a')
     if f then
         logFile = f
-        logFile:write(string.format('\n===== %s  bulktrade started on %s (%s) =====\n',
-            os.date('%Y-%m-%d %H:%M:%S'), who,
-            (args[1] and args[1]:lower() == 'worker') and 'worker' or 'controller'))
+        logFile:write(string.format('\n===== %s  bulktrade started on %s =====\n',
+            os.date('%Y-%m-%d %H:%M:%S'), who))
         logFile:flush()
     else
         printf('\at[bulktrade]\ax \ayCould not open log file %s - logging to chat/UI only.\ax', logFilePath)
@@ -340,10 +347,48 @@ local function listText(list)
     return #parts > 0 and table.concat(parts, ', ') or 'nothing'
 end
 
+-- The one primary character. The file is the only source of truth: a character is the primary
+-- if and only if the file holds its name. armorturnin reads the same file (keep them in step).
+local ROLE = {
+    DEFAULT  = 'Bowner',                                   -- used until a primary has been chosen
+    file     = mq.configDir .. '\\armor_primary.txt',
+    cur      = nil,      -- display name of the primary (nil = file unreadable: nobody is)
+    POLL_MS  = 1000,
+    HANDOVER_DELAY_MS = 2000,    -- let everyone leave the old session first
+    HANDOVER_WAIT_MS  = 12000,   -- wait this long for the old session's characters to report in
+    lastPoll = 0,
+    confirm  = nil,      -- UI: name waiting for a Yes/No
+    req      = nil,      -- UI: confirmed name, handled by the pump
+    handover = nil,      -- session passed on by the previous primary
+}
+
+-- Name in the file; DEFAULT when there is no file yet; nil when it cannot be read properly.
+function ROLE.read()
+    local f, _, code = io.open(ROLE.file, 'r')
+    if not f then return code == 2 and ROLE.DEFAULT or nil end
+    local txt = f:read('*a') or ''
+    f:close()
+    local n = txt:match('^(%a+)%s*\n')
+    return n and titleCase(n:lower()) or nil
+end
+
+function ROLE.write(name)
+    local f, e = io.open(ROLE.file, 'w')
+    if not f then return false, e end
+    f:write(titleCase(lower(name)), '\n')
+    f:close()
+    return lower(ROLE.read()) == lower(name), 'could not read it back'
+end
+
+-- Fresh read, used right before anything is handed to a guildmaster. Unreadable file = no.
+function ROLE.isMe() return lower(ROLE.read()) == ME end
+
+ROLE.cur = ROLE.read()
+
 -- shared runtime flags
 local state = {
     running      = true,
-    isController = not (args[1] and lower(args[1]) == 'worker'),
+    isController = lower(ROLE.cur) == ME,
 }
 
 ---------------------------------------------------------------------------
@@ -983,10 +1028,23 @@ function wk.onMessage(from, c)
         wk.lastHello = 0
         return
     end
+    if c.t == 'role' then                      -- someone changed the primary: re-read the file now
+        ROLE.sync(true)
+        return
+    end
+    if c.t == 'handover' then                  -- the previous primary passes its session on to me
+        ROLE.sync(true)
+        if state.isController and from ~= ME then
+            ROLE.handover = { c = c, at = mq.gettime() + ROLE.HANDOVER_DELAY_MS,
+                              deadline = mq.gettime() + ROLE.HANDOVER_WAIT_MS }
+        end
+        return
+    end
     if c.t == 'join' then
         local refuse
-        if state.isController and from ~= ME then
-            refuse = 'that character is running the controller'
+        ROLE.sync(true)
+        if from ~= lower(ROLE.cur) then
+            refuse = (ROLE.cur or 'nobody') .. ' is the primary character'
         elseif wk.controller and wk.controller ~= from and not c.force then
             refuse = 'already in a session with ' .. dn(wk.controller)
         end
@@ -2855,7 +2913,7 @@ local ui = { open = true, show = true, sel = {}, launch = {}, autoSel = {}, rows
 local function refreshPeerRows()
     local now = mq.gettime()
     local rows, seen = {}, {}
-    rows[1] = { l = ME, name = MY_NAME, status = 'me (controller)', running = true, selectable = true }
+    rows[1] = { l = ME, name = MY_NAME, status = 'me (primary)', running = true, selectable = true }
     seen[ME] = true
     for l, p in pairs(ctl.peers) do
         if now - p.last <= CFG.PEER_STALE_MS and not seen[l] then
@@ -3209,7 +3267,9 @@ function TI.run(k)
         TI.status = m
         err('Turn-in: %s', m)
     end
-    if not state.isController then return end            -- never on a worker-only character
+    if not state.isController or not ROLE.isMe() then    -- never on anyone but the primary
+        return fail('%s is not the primary character', MY_NAME)
+    end
     if cursorHasItem() and not clearCursor() then return fail('the cursor is not empty') end
     if TI.giveOpen() then TI.cleanup() end
     local n = #TI.items(k)
@@ -3253,6 +3313,7 @@ function TI.run(k)
         if #list == 0 then break end
         if TI.abort then return fail('aborted after %d piece(s)', given) end
         windows = windows + 1
+        if not ROLE.isMe() then return fail('%s is no longer the primary character', MY_NAME) end
         if windows > maxWindows then return fail('pieces are not leaving the bags; stopped after %d', given) end
         if not onGm() then return fail('lost target on %s or out of range', g.name) end
         TI.status = string.format('Handing %s pieces to %s (%d given, %d left)...', cls, g.name, given, #list)
@@ -3275,6 +3336,7 @@ function TI.run(k)
         waitFor(pauseMs, function() return TI.abort end)
         if TI.abort then return fail('aborted after %d piece(s)', given) end
         if not TI.giveOpen() then return fail('give window closed before Give was pressed') end
+        if not ROLE.isMe() then return fail('%s is no longer the primary character', MY_NAME) end
         mq.cmd('/notify GiveWnd GVW_Give_Button leftmouseup')
         if not waitFor(CFG.STEP_TIMEOUT_MS * 2, function() return not TI.giveOpen() end) then
             return fail('give window did not close after Give')
@@ -3321,9 +3383,124 @@ function TI.step()
 end
 
 ---------------------------------------------------------------------------
+-- ROLE SWITCH (never blocks: called from the pump and from message handlers)
+---------------------------------------------------------------------------
+-- Why the primary cannot change right now (nil = it can).
+function ROLE.busy()
+    if state.isController then
+        if ctl.phase == 'running' then return 'a trade run is in progress' end
+        if ctl.phase == 'joining' then return 'the session is still forming' end
+        if ctl.bs then return 'a bag swap is in progress' end
+        if TI.state ~= 'idle' then return 'a turn-in is in progress' end
+    elseif wk.job or wk.trade then
+        return 'this character is still busy with a job'
+    end
+    return nil
+end
+
+-- I was the primary and no longer am: stop everything, pass the session on, become a worker.
+function ROLE.demote()
+    local h = { to = 'wk', t = 'handover', members = {}, owners = {},
+                dump = ctl.dump, overflow = ctl.overflow }
+    for _, m in ipairs(ctl.members) do h.members[#h.members + 1] = dn(m) end
+    for k = 1, NSETS do
+        if ctl.owner[k] then h.owners[#h.owners + 1] = { class = ARMOR_SETS[k].class, m = ctl.owner[k] } end
+    end
+    if TI.state ~= 'idle' then
+        TI.abort = true
+        wk.abortReq = true
+    end
+    TI.req, ctl.req, ROLE.handover = nil, nil, nil
+    if ctl.phase == 'running' then abortRun('the primary character changed') end
+    abortBagSwap('the primary character changed')
+    disband()
+    state.isController = false
+    wk.lastHello = 0
+    if ROLE.cur then sendTo(lower(ROLE.cur), h) end
+    warn('%s is now the primary character - %s is a worker.', ROLE.cur or 'Nobody', MY_NAME)
+end
+
+-- I am the primary now.
+function ROLE.promote()
+    if wk.controller then
+        wk.abortReq = true
+        clearSession(MY_NAME .. ' is now the primary')
+    end
+    ctl.members, ctl.info, ctl.sid, ctl.banker, ctl.preview = {}, {}, nil, nil, nil
+    ctl.phase, ctl.req, ctl.lastPeerRefresh = 'setup', nil, 0
+    TI.req, TI.lastScan = nil, 0
+    state.isController = true
+    ui.open, ui.show = true, true
+    broadcast({ to = 'wk', t = 'ping' })
+    ok('%s is now the primary character. Everyone else is a worker.', MY_NAME)
+end
+
+-- Follow the file. An unreadable file keeps the last known role (hand-ins re-check it themselves).
+function ROLE.sync(force)
+    local now = mq.gettime()
+    if not force and now - ROLE.lastPoll < ROLE.POLL_MS then return end
+    ROLE.lastPoll = now
+    local n = ROLE.read()
+    if not n then return end
+    ROLE.cur = n
+    local mine = lower(n) == ME
+    if mine and not state.isController then ROLE.promote()
+    elseif not mine and state.isController then ROLE.demote() end
+end
+
+-- Confirmed in the UI: write the file, then let everyone (me included) follow it.
+function ROLE.change(name)
+    ROLE.sync(true)
+    if lower(name) == lower(ROLE.cur) then return msg('%s is already the primary character.', name) end
+    local why = ROLE.busy()
+    if why then return err('The primary character was not changed: %s.', why) end
+    local okW, e = ROLE.write(name)
+    if not okW then return err('Could not save the primary character to %s: %s', ROLE.file, tostring(e)) end
+    ROLE.sync(true)
+    broadcast({ to = 'wk', t = 'role' })
+end
+
+-- New primary: take over class owners and mules, then form the same session again once its
+-- characters report in (whoever is missing is left out).
+function ROLE.applyHandover()
+    local h = ROLE.handover
+    if not h or not state.isController then return end
+    if ctl.phase ~= 'setup' then ROLE.handover = nil return end       -- the user was faster
+    local now = mq.gettime()
+    if now < h.at then return end
+    if not h.assigned then
+        h.assigned = true
+        ctl.owner = {}
+        for _, o in ipairs(h.c.owners or {}) do
+            for k = 1, NSETS do if ARMOR_SETS[k].class == o.class then ctl.owner[k] = o.m end end
+        end
+        ctl.dump, ctl.overflow = h.c.dump, h.c.overflow
+    end
+    local ready, missing = {}, {}
+    for _, n in ipairs(h.c.members or {}) do
+        local l, row = lower(n), nil
+        for _, r in ipairs(ui.rows) do if r.l == l and r.running and r.selectable then row = r end end
+        if row then ready[#ready + 1] = l else missing[#missing + 1] = n end
+    end
+    if #missing > 0 and now < h.deadline then return end
+    ROLE.handover = nil
+    if #(h.c.members or {}) == 0 then return end
+    if #missing > 0 then warn('Not in the new session (no answer): %s.', table.concat(missing, ', ')) end
+    ui.sel = {}
+    for _, l in ipairs(ready) do ui.sel[l] = true end
+    if #ready >= 2 then ctl.req = { kind = 'form' } end
+end
+
+---------------------------------------------------------------------------
 -- PUMP (messages + heartbeat + controller; never blocks)
 ---------------------------------------------------------------------------
 pump = function()
+    if ROLE.req then
+        local n = ROLE.req
+        ROLE.req = nil
+        ROLE.change(n)
+    end
+    ROLE.sync()
     while #inbox > 0 do
         local m = table.remove(inbox, 1)
         local c = m.c
@@ -3335,7 +3512,10 @@ pump = function()
     end
     wkHeartbeat()
     wkTradeGuard()
-    if state.isController then ctl.tick() end
+    if state.isController then
+        ROLE.applyHandover()
+        ctl.tick()
+    end
 end
 
 ---------------------------------------------------------------------------
@@ -3372,12 +3552,14 @@ local function request(kind) ctl.req = { kind = kind } end
 
 local function drawParticipants(locked)
     local flags = bit32.bor(ImGuiTableFlags.Borders, ImGuiTableFlags.RowBg)
-    if ImGui.BeginTable('##bt_peers', 4, flags) then
+    if ImGui.BeginTable('##bt_peers', 5, flags) then
         ImGui.TableSetupColumn('In', ImGuiTableColumnFlags.WidthFixed, 28)
         ImGui.TableSetupColumn('Character', ImGuiTableColumnFlags.WidthStretch)
         ImGui.TableSetupColumn('Status', ImGuiTableColumnFlags.WidthStretch)
         ImGui.TableSetupColumn('Launch', ImGuiTableColumnFlags.WidthFixed, 50)
+        ImGui.TableSetupColumn('Primary', ImGuiTableColumnFlags.WidthFixed, 100)
         ImGui.TableHeadersRow()
+        local noSwitch = ROLE.busy()
         for _, r in ipairs(ui.rows) do
             ImGui.PushID(r.l)
             ImGui.TableNextRow()
@@ -3431,6 +3613,14 @@ local function drawParticipants(locked)
             if r.peer then
                 local lv, lp = ImGui.Checkbox('##launch', ui.launch[r.l] == true)
                 if lp then ui.launch[r.l] = lv or nil end
+            end
+            ImGui.TableNextColumn()
+            if r.l == ME then
+                colored(COLORS.ok, 'primary')
+            elseif r.running then
+                ImGui.BeginDisabled(noSwitch ~= nil)
+                if ImGui.SmallButton('Make primary') then ROLE.confirm = r.name end
+                ImGui.EndDisabled()
             end
             ImGui.PopID()
         end
@@ -3500,8 +3690,42 @@ end
 
 local drawUIInner
 local lastUIError = 0
+
+-- Yes/No window for changing the primary (any character). On a worker it also shows its role.
+local function drawRole()
+    if not ROLE.confirm and (state.isController or not ROLE.show) then return end
+    ImGui.SetNextWindowSize(440, 170, ImGuiCond.FirstUseEver)
+    local open, draw = ImGui.Begin('Primary character##bulktrade_role', true)
+    if draw then
+        local okB, e = pcall(function()
+            local to = ROLE.confirm
+            if to then
+                colored(COLORS.warn, string.format('Make %s the primary character?', to))
+                ImGui.TextWrapped('%s', string.format('%s becomes a worker, and only %s can turn in armor.%s',
+                    ROLE.cur or 'The current primary', to,
+                    state.isController and '' or ' Anything the current primary is running is stopped.'))
+                if ImGui.Button('Yes, make primary') then ROLE.req, ROLE.confirm = to, nil end
+                ImGui.SameLine()
+                if ImGui.Button('No') then ROLE.confirm = nil end
+            else
+                ImGui.Text('%s is a worker. Primary character: %s', MY_NAME, ROLE.cur or 'unknown')
+                if ImGui.Button('Make ' .. MY_NAME .. ' primary') then ROLE.confirm = MY_NAME end
+            end
+        end)
+        if not okB then
+            ImGui.End()
+            error(e, 0)
+        end
+    end
+    ImGui.End()
+    if not open then ROLE.confirm, ROLE.show = nil, false end
+end
+
 local function drawUI()
-    local okD, e = pcall(drawUIInner)
+    local okD, e = pcall(function()
+        if state.isController then drawUIInner() end
+        drawRole()
+    end)
     if not okD then
         -- Never let a drawing error end the script; log it at most every 5 s.
         if mq.gettime() - lastUIError > 5000 then
@@ -3520,6 +3744,7 @@ drawUIInner = function()
       local okBody, eBody = pcall(function()
         local phase = ctl.phase
         local running = phase == 'running'
+        ImGui.Text('Primary character: %s', ROLE.cur or 'unknown')
         colored(running and COLORS.warn or COLORS.info, string.format('Phase: %s%s', phase,
             running and string.format('  (round %d, %s)', ctl.round, ctl.sub or '') or ''))
         if not navLoaded() then colored(COLORS.error, 'MQ2Nav is not loaded - navigation will not work.') end
@@ -3739,7 +3964,10 @@ mq.bind('/bulktrade', function(arg)
         wk.abortReq = true
         TI.abort = true
     elseif a == 'gm' then
-        if state.isController then ctl.req = { kind = 'gmsend' } else err('/bulktrade gm works on the controller.') end
+        if state.isController then ctl.req = { kind = 'gmsend' } else err('/bulktrade gm works on the primary character.') end
+    elseif a == 'primary' then
+        if state.isController then msg('%s is already the primary character.', MY_NAME)
+        else ROLE.confirm = MY_NAME end
     elseif a == 'leave' then
         if wk.controller then
             wk.abortReq = true
@@ -3748,18 +3976,24 @@ mq.bind('/bulktrade', function(arg)
             clearSession('/bulktrade leave')
             if c == ME then disband() end
         end
-    else
+    elseif state.isController then
         ui.show = not ui.show
+    else
+        ROLE.show = not ROLE.show
     end
 end)
 
+-- Every character registers the UI (its role can change); drawUI shows what fits the role.
+mq.imgui.init('bulktrade', drawUI)
 if state.isController then
-    mq.imgui.init('bulktrade', drawUI)
     broadcast({ to = 'wk', t = 'ping' })
     refreshPeerRows()
-    msg('Controller ready. Run "/lua run bulktrade worker" on the other characters. /bulktrade toggles the window, /bulktrade quit stops.')
+    msg('%s is the primary character. Run "/lua run bulktrade" on the other characters. /bulktrade toggles the window, /bulktrade quit stops.', MY_NAME)
 else
-    msg('Worker ready - waiting for a controller. /bulktrade quit stops, /bulktrade leave leaves a session.')
+    -- Started by hand (no "worker" argument): show who the primary is and how to change it.
+    ROLE.show = not (args[1] and lower(args[1]) == 'worker')
+    msg('Worker ready - the primary character is %s. /bulktrade primary makes %s the primary, /bulktrade quit stops.',
+        ROLE.cur or 'unknown', MY_NAME)
 end
 if logFilePath then msg('Logging to %s', logFilePath) end
 

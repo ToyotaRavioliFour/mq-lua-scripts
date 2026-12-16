@@ -57,6 +57,10 @@ Copy the `armorturnin` folder into your MacroQuest `lua` folder. Moving to the g
 
 With no arguments it opens a window, scans your bags and offers to run to the guildmaster for the set you have most of. With arguments it doesn't move: stand next to the guildmaster first. `dry` only lists the matching items.
 
+In the window, click any set in the table to turn in that one instead.
+
+Only the primary character can hand armor in (see bulktrade below). `dry` works on any character.
+
 `/armorturnin` toggles the window and `/armorturnin quit` stops the script.
 
 ## groupinvite
@@ -80,23 +84,27 @@ Sorts class armor between 2 to 7 characters on the same PC, so each one holds th
 
 Copy the `bulktrade` folder into your MacroQuest `lua` folder. It needs MQ2Nav. MQ2DanNet is optional (it lets the window start the workers), and MQ2EasyFind is needed to leave The Bazaar for a guildmaster run.
 
-On the main character, then on every other character:
+Run it on every character:
 
 ```
 /lua run bulktrade
-/lua run bulktrade worker
 ```
 
-From the main character's window you can:
+There is always exactly one primary character, and everyone else is a worker. The primary has the window and is the only one that can turn in armor. It is `Bowner` until you choose another one.
+
+To change it, click **Make primary** next to a character in the primary's window, or type `/bulktrade primary` on the character that should take over. Both ask for confirmation. The session, class owners and mules carry over to the new primary. The choice is saved in `armor_primary.txt` in the MacroQuest config folder, which `armorturnin` also follows.
+
+From the primary character's window you can:
 
 - Gather everyone at the nearest banker and trade armor to its assigned owners.
 - Send the other characters to the guildmaster of the class they hold most of.
 - **Swap bags** with a character, or have it **Refill** its bags from the bank.
-- Scan your own armor and turn it in. Only the character running this window can turn armor in; workers never do.
+- Scan your own armor and turn it in. Only the primary can turn armor in; workers never do.
 
 | Command | Effect |
 |---|---|
 | `/bulktrade` | Toggle the window |
+| `/bulktrade primary` | Make this character the primary (asks first) |
 | `/bulktrade gm` | Send the other characters to their guildmasters |
 | `/bulktrade abort` | Abort the current job |
 | `/bulktrade leave` | Leave the session (worker) |
@@ -104,4 +112,4 @@ From the main character's window you can:
 
 Settings are in the `CFG` table near the top of `bulktrade/init.lua`.
 
-Swap bags, Refill and the built-in turn-in have not been confirmed in game yet, so try them with a few items first.
+Swap bags, Refill, changing the primary and the built-in turn-in have not been confirmed in game yet, so try them with a few items first.

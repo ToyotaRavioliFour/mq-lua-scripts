@@ -36,6 +36,8 @@ local MAX_TRADES   = 10      -- most trades with one character (normally one is 
 local TRIES        = 2       -- failed trades before moving on to the next character
 local READY_MS     = 12000   -- wait for the started characters to answer
 local STEP_MS      = 3000    -- cursor / target / window changes
+local PICKUP_MS      = 12000   -- keep trying to pick up the first coin of a trade
+local PICKUP_MORE_MS = 6000    -- ... and the others, before trading without them
 local OPEN_MS      = 8000    -- trade window opening
 local NAV_MS       = 45000
 local PLACE_MS     = 110000  -- receiver: wait for a character to run over and place its coin
@@ -266,35 +268,50 @@ local function runGiver(receiver)
         return id
     end
 
-    -- All coin of one kind onto the cursor. Returns the amount picked up (0 = failed).
-    local function pickUp(i, amount)
+    local function closeQuantity()
+        if quantityOpen() then
+            mq.TLO.Window('QuantityWnd').DoClose()
+            mq.delay(STEP_MS, function() return not quantityOpen() end)
+        end
+    end
+
+    -- All coin of one kind onto the cursor. The game sometimes ignores the click on the coin or on
+    -- Accept (mostly while a trade is open), so both are repeated until the coin is there.
+    -- Returns the amount picked up, or 0 and what went wrong.
+    local function pickUp(i, amount, ms)
         local inv = mq.TLO.Window('InventoryWindow')
-        for try = 1, 2 do
-            if try == 2 then                                -- it may need the inventory to be open
-                if inv.Open() == true then break end
-                inv.DoOpen()
-                wait(STEP_MS, function() return inv.Open() == true end)
+        local box = mq.TLO.Window('QuantityWnd').Child('QTYW_SliderInput')
+        local function got() return cursorCoin(i) > 0 end
+        local function full() return tonumber(box.Text()) == amount end
+        local deadline, why = mq.gettime() + ms, 'stopped'
+        while mq.gettime() < deadline and not got() and not stopWait() do
+            if not quantityOpen() then
+                if inv.Open() ~= true then
+                    inv.DoOpen()
+                    wait(1000, function() return inv.Open() == true end)
+                    wait(200)
+                end
+                clickMoney(i)
+                wait(1500, function() return quantityOpen() or got() end)
+                why = 'the click on it was ignored'
             end
-            clickMoney(i)
-            wait(STEP_MS / 2, function() return quantityOpen() or cursorCoin(i) > 0 end)
-            if quantityOpen() then
-                -- Ask for everything; whatever really ends up on the cursor is what counts.
-                local box = mq.TLO.Window('QuantityWnd').Child('QTYW_SliderInput')
-                local function full() return tonumber(box.Text()) == amount end
-                if not wait(300, full) then
-                    box.SetText(tostring(amount))
+            if quantityOpen() and not got() then
+                wait(250)                               -- pressing Accept at once can be ignored
+                if not full() then
+                    mq.cmdf('/notify QuantityWnd QTYW_Slider newvalue %d', amount)
                     if not wait(500, full) then
-                        mq.cmdf('/notify QuantityWnd QTYW_Slider newvalue %d', amount)
+                        box.SetText(tostring(amount))
                         wait(500, full)
                     end
                 end
                 mq.cmd('/nomodkey /notify QuantityWnd QTYW_Accept_Button leftmouseup')
-                wait(STEP_MS, function() return cursorCoin(i) > 0 end)
+                wait(1500, got)
+                why = quantityOpen() and 'Accept was ignored' or 'it did not reach the cursor'
             end
-            if cursorCoin(i) > 0 then return cursorCoin(i) end
-            if stopWait() then break end
         end
-        return 0
+        if got() then return cursorCoin(i) end
+        closeQuantity()
+        return 0, why
     end
 
     -- One trade. Returns the reason when it failed.
@@ -309,12 +326,20 @@ local function runGiver(receiver)
         mq.TLO.Spawn(id).DoTarget()
         if not wait(STEP_MS, function() return mq.TLO.Target.ID() == id end) then return 'could not target ' .. title(receiver) end
 
-        local placed, opened = {}, false
+        -- Coin that cannot be added to an open trade stays for the next one: what is already in the
+        -- window is traded instead of cancelling everything.
+        local placed, opened = { 0, 0, 0, 0 }, false
         for i, c in ipairs(COINS) do
-            placed[i] = 0
             if before[i] > 0 then
-                local n = pickUp(i, before[i])
-                if n == 0 then return 'could not pick up the ' .. c:lower() end
+                if opened then wait(500) end
+                local n, whyP = pickUp(i, before[i], opened and PICKUP_MORE_MS or PICKUP_MS)
+                if cancelled or not running then return 'stopped' end
+                if n == 0 then
+                    whyP = string.format('could not pick up the %s (%s)', c:lower(), whyP)
+                    if not opened then return whyP end
+                    warn('%s - it goes into the next trade.', whyP)
+                    break
+                end
                 wait(300)
                 -- Coin only ever goes to the receiver.
                 if mq.TLO.Target.ID() ~= id or mq.TLO.Target.Type() ~= 'PC' then return 'lost target' end
@@ -325,7 +350,12 @@ local function runGiver(receiver)
                     if tradeOpen() then
                         mq.cmdf('/nomodkey /notify TradeWnd TRDW_MyMoney%d leftmouseup', i - 1)
                     end
-                    if not wait(STEP_MS, gone) then return 'could not place the ' .. c:lower() .. ' in the trade window' end
+                    if not wait(STEP_MS, gone) then
+                        whyP = 'could not place the ' .. c:lower() .. ' in the trade window'
+                        if not opened or not stowCoin() then return whyP end
+                        warn('%s - it goes into the next trade.', whyP)
+                        break
+                    end
                 end
                 if not wait(opened and STEP_MS or OPEN_MS, tradeOpen) then return 'the trade window did not open' end
                 opened = true
@@ -355,10 +385,7 @@ local function runGiver(receiver)
             local why = tradeOnce()
             if why then
                 if mq.TLO.Navigation.Active() == true then mq.cmd('/nav stop') end
-                if quantityOpen() then
-                    mq.TLO.Window('QuantityWnd').DoClose()
-                    mq.delay(300)
-                end
+                closeQuantity()
                 cancelTrade()
                 warn('Trade failed: %s.', why)
                 send(receiver, 'failed', { why = why })

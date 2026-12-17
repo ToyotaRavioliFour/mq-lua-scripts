@@ -130,3 +130,20 @@ Characters trade one after the other. Each one runs next to the receiver if it i
 `/gemtrade stop` on the receiver stops everyone. The gem list and distances are at the top of `gemtrade/init.lua`.
 
 This script has not been confirmed in game yet, so try it with a few gems first.
+
+## cointrade
+
+You and everyone in your group hand all carried platinum, gold, silver and copper to one character. Needs MQ2DanNet and MQ2Nav, with all characters on the same PC.
+
+Copy the `cointrade` folder into your MacroQuest `lua` folder. Target the character that should receive the coin, or name it:
+
+```
+/lua run cointrade
+/lua run cointrade <Name>
+```
+
+The receiver must be one of your own characters on MQ2DanNet and in the same zone; it does not have to be in the group. Characters trade one after the other. Each one runs next to the receiver if it is within 100 units, and is skipped if it is further away. Coin in the bank is never touched.
+
+`/cointrade stop` stops everyone.
+
+This script has not been confirmed in game yet, so try it with a little coin first.

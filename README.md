@@ -113,3 +113,20 @@ From the primary character's window you can:
 Settings are in the `CFG` table near the top of `bulktrade/init.lua`.
 
 Swap bags, Refill, changing the primary and the built-in turn-in have not been confirmed in game yet, so try them with a few items first.
+
+## gemtrade
+
+Has everyone in your group trade their Blue Diamonds, Diamonds, Jacinths, Black Sapphires, Rubies and Sapphires to one character. Needs MQ2DanNet and MQ2Nav, with all characters on the same PC.
+
+Copy the `gemtrade` folder into your MacroQuest `lua` folder. Start it on the character that should receive the gems, or name that character from any other group member:
+
+```
+/lua run gemtrade
+/lua run gemtrade <Name>
+```
+
+Characters trade one after the other. Each one runs next to the receiver if it is within 100 units, and is skipped if it is further away. Only bags are searched, never the bank or worn items.
+
+`/gemtrade stop` on the receiver stops everyone. The gem list and distances are at the top of `gemtrade/init.lua`.
+
+This script has not been confirmed in game yet, so try it with a few gems first.

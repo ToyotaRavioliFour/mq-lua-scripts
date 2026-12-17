@@ -25,7 +25,7 @@ local actors = require('actors')
 ---------------------------------------------------------------------------
 -- SETTINGS
 ---------------------------------------------------------------------------
-local GEMS = { 'Blue Diamond', 'Diamond', 'Jacinth', 'Black Sapphire', 'Ruby', 'Sapphire' }
+local GEMS = { 'Blue Diamond', 'Diamond', 'Jacinth', 'Black Sapphire', 'Ruby', 'Sapphire', 'Fire Emerald' }
 
 local MAX_DISTANCE    = 100     -- a character further away than this does not move and is skipped
 local NEXT_TO         = 10      -- "next to" the receiver: stop this close

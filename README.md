@@ -116,7 +116,7 @@ Swap bags, Refill, changing the primary and the built-in turn-in have not been c
 
 ## gemtrade
 
-Has everyone in your group trade their Blue Diamonds, Diamonds, Jacinths, Black Sapphires, Rubies and Sapphires to one character. Needs MQ2DanNet and MQ2Nav, with all characters on the same PC.
+Has everyone in your group trade their Blue Diamonds, Diamonds, Jacinths, Black Sapphires, Rubies, Sapphires and Fire Emeralds to one character. Needs MQ2DanNet and MQ2Nav, with all characters on the same PC.
 
 Copy the `gemtrade` folder into your MacroQuest `lua` folder. Start it on the character that should receive the gems, or name that character from any other group member:
 
